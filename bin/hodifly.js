@@ -25,7 +25,7 @@ const path = require('path');
 const readline = require('readline');
 const { spawnSync } = require('child_process');
 
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 const PROG = 'hodifly';
 
 // ---------------------------------------------------------------------------------------------
@@ -1043,7 +1043,6 @@ async function cmdDb(args, opts) {
   // create
   const name = need(args[0], `which name? ${PROG} db create NAME [--engine postgresql] [--project P]`);
   const engine = dbEngine(opts.engine);
-  const e = DB_ENGINES[engine];
   const projectArg = typeof opts.project === 'string' ? opts.project : args[1];
   let profile;
   let project = null;
@@ -1055,13 +1054,34 @@ async function cmdDb(args, opts) {
     profile = pick(cfg, opts, null, { asProject: false }).profile;
   }
 
+  const { db, user, password, env } = await createDatabase(profile, name, engine, opts.user);
+  const e = DB_ENGINES[engine];
+
+  if (project) {
+    console.error(`Created ${engine} database ${db}, user ${user}, all privileges.`);
+    const out = await call(profile, 'set_env', { project: project.id, vars: JSON.stringify(env) });
+    return afterEnvWrite(out, profile, project.id, projectArg, opts);
+  }
+
+  if (wantJson()) {
+    return console.log(JSON.stringify({ engine, host: 'localhost', port: e.port, database: db, user, password, env }, null, 2));
+  }
+  console.error(`Created ${engine} database ${db}, user ${user}, all privileges.`);
+  console.error('The password is shown once, below. Keep it in your .env, not in your shell history.');
+  process.stdout.write(Object.entries(env).map(([k, v]) => `${k}=${quoteDotenv(v)}`).join('\n') + '\n');
+}
+
+// Database + user with a generated password + all privileges. Shared by `db create` and `import`.
+// Returns the names, the password and the env block (DATABASE_URL and DB_*); prints nothing.
+async function createDatabase(profile, name, engine, userName) {
+  const e = DB_ENGINES[engine];
   let restr = {};
   try { restr = (await call(profile, 'get_restrictions', {}, e.module)) || {}; } catch (err) {
     throw new ApiError(`${engine} is not available on ${profile.name}: ${err.message}`);
   }
   const prefix = restr.prefix || `${profile.user}_`;
   const db = dbPrefixed(name, prefix);
-  const user = dbPrefixed(typeof opts.user === 'string' ? opts.user : name, prefix);
+  const user = dbPrefixed(typeof userName === 'string' ? userName : name, prefix);
   const maxDb = Number(restr.max_database_name_length) || 64;
   const maxUser = Number(restr.max_username_length) || (engine === 'mysql' ? 47 : 63);
   if (!/^[a-z0-9_]+$/.test(db) || db.length > maxDb) {
@@ -1097,19 +1117,7 @@ async function cmdDb(args, opts) {
     DB_CONNECTION: e.connection, DB_HOST: 'localhost', DB_PORT: String(e.port),
     DB_DATABASE: db, DB_USERNAME: user, DB_PASSWORD: password,
   };
-
-  if (project) {
-    console.error(`Created ${engine} database ${db}, user ${user}, all privileges.`);
-    const out = await call(profile, 'set_env', { project: project.id, vars: JSON.stringify(env) });
-    return afterEnvWrite(out, profile, project.id, projectArg, opts);
-  }
-
-  if (wantJson()) {
-    return console.log(JSON.stringify({ engine, host: 'localhost', port: e.port, database: db, user, password, env }, null, 2));
-  }
-  console.error(`Created ${engine} database ${db}, user ${user}, all privileges.`);
-  console.error('The password is shown once, below. Keep it in your .env, not in your shell history.');
-  process.stdout.write(Object.entries(env).map(([k, v]) => `${k}=${quoteDotenv(v)}`).join('\n') + '\n');
+  return { db, user, password, env };
 }
 
 function dbUsage() {
@@ -1133,6 +1141,1097 @@ Options:
   --json          print everything as JSON (the password included)`);
 }
 
+// ---------------------------------------------------------------------------------------------
+// import: a Docker project (Dockerfile, docker-compose.yml) turned into a Hodifly project
+//
+// Nothing here runs Docker or builds an image. The files are READ for what Hodifly needs to know
+// (mode, runtime, build command, entry file, folders that must survive a deploy, environment
+// variables, databases), and everything a container brings with it that Hodifly does itself (the
+// web server, TLS, installing dependencies) is left behind on purpose. What cannot be carried over
+// (system packages, other services, a language Hodifly does not run) is said, never guessed.
+//
+// Read-only by default: with no --domain it prints the plan and writes hodifly.json. With
+// --domain and --repo or --push it also creates the project, its variables and its databases.
+// ---------------------------------------------------------------------------------------------
+
+// A small YAML reader: block maps and lists, scalars, quotes, flow [a, b] / {a: b}, | and >
+// blocks, anchors and << merges. Enough for docker-compose files, which is all it is for; when the
+// docker CLI is installed, `docker compose config` is asked first and this is only the fallback.
+function parseYaml(text) {
+  const lines = [];
+  String(text).replace(/^﻿/, '').replace(/\r\n/g, '\n').split('\n').forEach((raw, i) => {
+    const s = yamlStripComment(raw);
+    const t = s.trim();
+    if (t === '' || t === '---' || t === '...' || t.startsWith('%')) return;
+    lines.push({ indent: s.match(/^ */)[0].length, text: t, raw, n: i + 1 });
+  });
+  const anchors = Object.create(null);
+  let pos = 0;
+
+  const isSeqItem = (t) => t === '-' || t.startsWith('- ');
+  const keyRe = /^("(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'#][^:]*?)\s*:(?:\s+(.*)|$)/;
+
+  function anchored(rest) {
+    const m = /^&(\S+)\s*(.*)$/.exec(rest);
+    return m ? { name: m[1], rest: m[2] } : { name: null, rest };
+  }
+
+  function block(indent) {
+    const l = lines[pos];
+    if (!l || l.indent < indent) return null;
+    return isSeqItem(l.text) ? seq(l.indent) : map(l.indent);
+  }
+
+  function value(rest, ind) {
+    const a = anchored(rest);
+    // A flow collection may span several lines: gather them until the brackets close.
+    if (/^[[{]/.test(a.rest)) {
+      while (!flowClosed(a.rest) && pos < lines.length) a.rest += ' ' + lines[pos++].text;
+    }
+    let v;
+    if (a.rest === '') {
+      const next = lines[pos];
+      v = next && (next.indent > ind || (next.indent === ind && isSeqItem(next.text))) ? block(next.indent) : null;
+    } else if (/^[|>][-+0-9]*$/.test(a.rest)) {
+      const fold = a.rest[0] === '>';
+      const got = [];
+      let base = null;
+      while (pos < lines.length && lines[pos].indent > ind) {
+        if (base === null) base = lines[pos].indent;
+        got.push(lines[pos].raw.slice(base));
+        pos++;
+      }
+      v = got.join(fold ? ' ' : '\n');
+    } else {
+      v = scalar(a.rest);
+    }
+    if (a.name) anchors[a.name] = v;
+    return v;
+  }
+
+  function seq(ind) {
+    const out = [];
+    while (pos < lines.length && lines[pos].indent === ind && isSeqItem(lines[pos].text)) {
+      const l = lines[pos];
+      const rest = l.text.slice(1).trim();
+      const km = rest && !/^["'[{]/.test(rest) ? keyRe.exec(rest) : null;
+      if ((km && /^[A-Za-z0-9_.\/-]+$/.test(km[1])) || /^["'][^"']*["']\s*:(\s|$)/.test(rest)) {
+        // "- key: value" opens a map whose keys sit two columns in.
+        l.indent = ind + 2;
+        l.text = rest;
+        out.push(map(ind + 2));
+        continue;
+      }
+      pos++;
+      out.push(value(rest, ind));
+    }
+    return out;
+  }
+
+  function map(ind) {
+    const out = {};
+    while (pos < lines.length && lines[pos].indent === ind && !isSeqItem(lines[pos].text)) {
+      const l = lines[pos];
+      const m = keyRe.exec(l.text);
+      if (!m) throw new ApiError(`YAML line ${l.n}: expected "key: value"`);
+      pos++;
+      const key = unquote(m[1]);
+      const rest = (m[2] || '').trim();
+      if (key === '<<') {
+        const v = value(rest, ind);
+        for (const src of Array.isArray(v) ? v : [v]) if (src && typeof src === 'object') {
+          for (const [k, x] of Object.entries(src)) if (!(k in out)) out[k] = x;
+        }
+        continue;
+      }
+      out[key] = value(rest, ind);
+    }
+    return out;
+  }
+
+  function flowClosed(s) {
+    let depth = 0;
+    let q = null;
+    for (const c of s) {
+      if (q) { if (c === q) q = null; continue; }
+      if (c === '"' || c === "'") q = c;
+      else if (c === '[' || c === '{') depth++;
+      else if (c === ']' || c === '}') depth--;
+    }
+    return depth <= 0;
+  }
+
+  function unquote(s) {
+    if (s.length >= 2 && s[0] === '"' && s[s.length - 1] === '"') {
+      return s.slice(1, -1).replace(/\\(["\\\/nt])/g, (_, c) => ({ n: '\n', t: '\t' }[c] || c));
+    }
+    if (s.length >= 2 && s[0] === "'" && s[s.length - 1] === "'") return s.slice(1, -1).replace(/''/g, "'");
+    return s;
+  }
+
+  function splitFlow(s) {
+    const parts = [];
+    let depth = 0;
+    let q = null;
+    let cur = '';
+    for (const c of s) {
+      if (q) { cur += c; if (c === q) q = null; continue; }
+      if (c === '"' || c === "'") { q = c; cur += c; continue; }
+      if (c === '[' || c === '{') depth++;
+      if (c === ']' || c === '}') depth--;
+      if (c === ',' && depth === 0) { parts.push(cur.trim()); cur = ''; continue; }
+      cur += c;
+    }
+    if (cur.trim()) parts.push(cur.trim());
+    return parts;
+  }
+
+  function scalar(s) {
+    if (s.startsWith('*')) return anchors[s.slice(1)] ?? null;
+    if (s.startsWith('[') && s.endsWith(']')) return splitFlow(s.slice(1, -1)).map(scalar);
+    if (s.startsWith('{') && s.endsWith('}')) {
+      const o = {};
+      for (const p of splitFlow(s.slice(1, -1))) {
+        const m = /^("[^"]*"|'[^']*'|[^:]+?)\s*:\s*(.*)$/.exec(p);
+        if (m) o[unquote(m[1])] = scalar(m[2]);
+      }
+      return o;
+    }
+    if (s === '~' || s === 'null') return null;
+    if (s === 'true' || s === 'false') return s === 'true';
+    return unquote(s);
+  }
+
+  const doc = lines.length ? block(0) : null;
+  if (pos < lines.length) throw new ApiError(`YAML line ${lines[pos].n}: unexpected indentation`);
+  return doc;
+}
+
+// Remove a # comment that is not inside quotes and follows a space (YAML's own rule).
+function yamlStripComment(line) {
+  let q = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { if (c === q) q = null; continue; }
+    if (c === '"' || c === "'") { q = c; continue; }
+    if (c === '#' && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i);
+  }
+  return line;
+}
+
+// A Dockerfile, read into stages. Only the instructions that tell us something are kept.
+function parseDockerfile(text) {
+  const logical = [];
+  const raws = String(text).replace(/\r\n/g, '\n').split('\n');
+  let cur = '';
+  for (let i = 0; i < raws.length; i++) {
+    const raw = raws[i];
+    const t = raw.trim();
+    // Comments and blank lines are skipped, also in the middle of a \ continuation (Docker does).
+    if (t === '' || t.startsWith('#')) continue;
+    if (/\\$/.test(raw.trimEnd())) { cur += raw.trimEnd().slice(0, -1) + ' '; continue; }
+    const line = (cur + raw).trim();
+    cur = '';
+    // Heredocs (RUN <<EOF, COPY <<EOF file): their bodies are data, never instructions.
+    const bodies = [];
+    for (const h of line.matchAll(/<<(-?)(["']?)([A-Za-z_][A-Za-z0-9_]*)\2/g)) {
+      const body = [];
+      while (++i < raws.length) {
+        if ((h[1] ? raws[i].replace(/^\t+/, '') : raws[i]).trim() === h[3]) break;
+        body.push(raws[i]);
+      }
+      bodies.push(body.join('\n'));
+    }
+    logical.push({ line, bodies });
+  }
+  if (cur.trim()) logical.push({ line: cur.trim(), bodies: [] });
+
+  const globalArgs = {};
+  const stages = [];
+  let st = null;
+  const words = (s) => {
+    const j = jsonArray(s);
+    if (j) return j;
+    return (s.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^(["'])(.*)\1$/, '$2'));
+  };
+  const subst = (s, vars) => String(s).replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}?/g,
+    (all, k, d) => (vars[k] !== undefined ? vars[k] : d !== undefined ? d : all));
+
+  for (const { line, bodies } of logical) {
+    const m = /^([A-Za-z]+)\s+([\s\S]*)$/.exec(line);
+    if (!m) continue;
+    const ins = m[1].toUpperCase();
+    let rest = m[2].trim();
+
+    if (ins === 'ARG') {
+      for (const w of words(rest)) {
+        const eq = w.indexOf('=');
+        const k = eq > 0 ? w.slice(0, eq) : w;
+        const v = eq > 0 ? w.slice(eq + 1) : undefined;
+        if (st) st.args[k] = v !== undefined ? v : (globalArgs[k] ?? null);
+        else globalArgs[k] = v ?? null;
+      }
+      continue;
+    }
+    if (ins === 'FROM') {
+      const w = words(rest).filter((x) => !x.startsWith('--'));
+      const prev = w[0] && stages.find((s) => s.name && s.name.toLowerCase() === w[0].toLowerCase());
+      st = {
+        image: subst(w[0] || '', globalArgs),
+        name: (w[1] || '').toLowerCase() === 'as' ? w[2] : null,
+        parent: prev || null,
+        workdir: prev ? prev.workdir : '/',
+        env: prev ? { ...prev.env } : {},
+        args: {},
+        runs: [], copies: [], volumes: [], cmd: null, entrypoint: null,
+      };
+      stages.push(st);
+      continue;
+    }
+    if (!st) continue;
+    const vars = { ...globalArgs, ...st.args, ...st.env };
+    if (ins === 'ENV') {
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rest)) {
+        const re = /([A-Za-z_][A-Za-z0-9_]*)=("(?:[^"\\]|\\.)*"|'[^']*'|\S*)/g;
+        let e;
+        while ((e = re.exec(rest))) st.env[e[1]] = subst(e[2].replace(/^(["'])([\s\S]*)\1$/, '$2'), vars);
+      } else {
+        const sp = rest.search(/\s/);
+        if (sp > 0) st.env[rest.slice(0, sp)] = subst(rest.slice(sp).trim(), vars);
+      }
+    } else if (ins === 'WORKDIR') {
+      const d = subst(rest.replace(/^(["'])(.*)\1$/, '$2'), vars);
+      st.workdir = d.startsWith('/') ? d : path.posix.join(st.workdir, d);
+    } else if (ins === 'RUN') {
+      const j = jsonArray(rest);
+      const cmdText = j ? j.join(' ') : rest.replace(/^(--\S+\s+)+/, '');
+      // RUN <<EOF: the script is the body; anything else on the line (bash <<EOF) is the shell.
+      st.runs.push(bodies.length ? bodies.join('\n') : cmdText);
+    } else if (ins === 'COPY' || ins === 'ADD') {
+      const w = words(rest);
+      const from = (w.find((x) => x.startsWith('--from=')) || '').slice(7) || null;
+      const plain = w.filter((x) => !x.startsWith('--') && !x.startsWith('<<'));
+      if (bodies.length) continue;   // COPY <<EOF file: an inline file, nothing to learn
+      if (plain.length >= 2) st.copies.push({ from, srcs: plain.slice(0, -1).map((x) => subst(x, vars)), dest: subst(plain[plain.length - 1], vars) });
+    } else if (ins === 'CMD') {
+      st.cmd = words(rest).map((x) => subst(x, vars));
+    } else if (ins === 'ENTRYPOINT') {
+      st.entrypoint = words(rest).map((x) => subst(x, vars));
+    } else if (ins === 'VOLUME') {
+      st.volumes.push(...words(rest));
+    }
+  }
+  return { stages, globalArgs };
+}
+
+function jsonArray(s) {
+  if (!/^\s*\[/.test(s)) return null;
+  try {
+    const v = JSON.parse(s);
+    return Array.isArray(v) ? v.map(String) : null;
+  } catch {
+    return null;
+  }
+}
+
+// What a base image is, and the Hodifly runtime it maps to.
+function classifyImage(ref) {
+  let s = String(ref || '').split('@')[0].toLowerCase();
+  const slash = s.lastIndexOf('/');
+  const colon = s.lastIndexOf(':');
+  const name = colon > slash ? s.slice(0, colon) : s;
+  const tag = colon > slash ? s.slice(colon + 1) : 'latest';
+  const short = name.split('/').pop();
+  const ver = (/^(\d+(?:\.\d+)?)/.exec(tag) || [])[1] || null;
+  const major = ver ? ver.split('.')[0] : null;
+  const k = (kind, runtime) => ({ ref, name, short, tag, kind, runtime });
+
+  if (/^(node|bitnami\/node)$/.test(name) || short === 'node') return k('node', major ? `node:${major}` : null);
+  if (short === 'php' || /\/php$/.test(name) || /^serversideup\/php/.test(name)) {
+    return k('php', ver && ver.includes('.') ? `php:${ver}` : null);
+  }
+  if (short === 'python' || short === 'pypy') return k('python', ver && ver.includes('.') ? `python:${ver}` : null);
+  if (short === 'ruby') return k('ruby', ver && ver.includes('.') ? `ruby:${ver}` : null);
+  if (/^(nginx|nginxinc\/.*|httpd|caddy|lighttpd|apache)$/.test(name) || ['nginx', 'httpd', 'caddy', 'lighttpd', 'nginx-unprivileged'].includes(short)) return k('static');
+  if (/^(mysql|mariadb|percona)(-server)?$/.test(short) || /^percona-server/.test(short)) return k('mysql');
+  if (/^(postgres|postgresql|postgis|timescaledb.*)$/.test(short)) return k('postgresql');
+  if (/^(redis|valkey|keydb)$/.test(short)) return k('redis');
+  if (/^(golang|go)$/.test(short)) return k('unsupported:Go');
+  if (/^(openjdk|eclipse-temurin|amazoncorretto|maven|gradle|tomcat|jetty)$/.test(short)) return k('unsupported:Java');
+  if (/^(rust)$/.test(short)) return k('unsupported:Rust');
+  if (/dotnet|aspnet/.test(name)) return k('unsupported:.NET');
+  if (/^(elixir|erlang)$/.test(short)) return k('unsupported:Elixir');
+  if (/^(deno|denoland\/deno)$/.test(short) || name.endsWith('/deno')) return k('unsupported:Deno');
+  if (/^(oven\/bun|bun)$/.test(name) || short === 'bun') return k('unsupported:Bun');
+  if (/^(mongo|elasticsearch|opensearch|rabbitmq|kafka|minio|memcached|clickhouse.*|meilisearch|typesense|neo4j|influxdb|cassandra)$/.test(short)) return k('service');
+  if (/^(mailhog|mailpit|adminer|phpmyadmin|pgadmin4|traefik|certbot|portainer|watchtower|ofelia|mailcatcher|maildev|buggregator)$/.test(short)) return k('devtool');
+  if (/^(alpine|debian|ubuntu|scratch|busybox|centos|fedora|rockylinux|almalinux|distroless|static|base)$/.test(short) || name.startsWith('gcr.io/distroless')) return k('os');
+  return k('unknown');
+}
+
+const IMPORT_SKIP_ENV = new Set(['PATH', 'HOME', 'HOSTNAME', 'PORT', 'HOST', 'LANG', 'LC_ALL', 'LANGUAGE', 'TERM',
+  'PYTHONUNBUFFERED', 'PYTHONDONTWRITEBYTECODE', 'PIP_NO_CACHE_DIR', 'PIP_DISABLE_PIP_VERSION_CHECK',
+  'COMPOSER_ALLOW_SUPERUSER', 'DEBIAN_FRONTEND', 'NPM_CONFIG_LOGLEVEL', 'YARN_VERSION', 'NODE_VERSION',
+  'PHP_VERSION', 'PYTHON_VERSION', 'RUBY_VERSION', 'GEM_HOME', 'BUNDLE_PATH', 'BUNDLE_APP_CONFIG',
+  'APACHE_DOCUMENT_ROOT', 'NGINX_VERSION', 'GPG_KEY', 'PHPIZE_DEPS', 'PHP_INI_DIR', 'PHP_CFLAGS',
+  'PHP_CPPFLAGS', 'PHP_LDFLAGS', 'PHP_SHA256', 'PHP_URL', 'PHP_ASC_URL', 'GOSU_VERSION']);
+
+// The web roots a static server image serves from.
+const STATIC_ROOTS = ['/usr/share/nginx/html', '/usr/local/apache2/htdocs', '/var/www/html', '/srv', '/usr/share/caddy', '/var/www/localhost/htdocs'];
+
+function relTo(base, p) {
+  const b = String(base || '/').replace(/\/+$/, '');
+  let r = String(p || '');
+  if (b && r === b) return '.';
+  if (b && r.startsWith(b + '/')) r = r.slice(b.length + 1);
+  return r.replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+// Split one RUN line into the commands chained in it.
+const runSteps = (run) => String(run).split(/\s*(?:&&|;|\|\||\n)\s*/).map((x) => x.trim()).filter(Boolean);
+
+const INSTALL_STEP = /^(npm\s+(ci|install|i)\b|yarn(\s+install)?(\s+--\S+)*$|pnpm\s+(install|i)\b|bun\s+install|composer\s+install|pip3?\s+install|python3?\s+-m\s+pip\s+install|poetry\s+install|pipenv\s+install|uv\s+(sync|pip)|bundle(\s+install)?\b|gem\s+install\s+bundler|corepack\s+enable|npm\s+i(nstall)?\s+-g\s+(npm|pnpm|yarn))/;
+const SYSTEM_STEP = /^(apt-get|apt|apk|yum|dnf|microdnf)\s/;
+const BUILD_STEP = /\b((npm|pnpm|yarn|bun)\s+(run\s+)?(build|generate|export)\b|npx\s+\S+\s+build\b|(next|nuxt|vite|ng|astro|gatsby|remix|tsc)\s+build\b|\btsc\b|hugo\b|jekyll\s+build|eleventy\b|bundle\s+exec\s+(rails|rake)\s+assets:precompile|(bin\/)?rails\s+assets:precompile|python3?\s+manage\.py\s+collectstatic)/;
+const NOISE_STEP = /^(cd|mkdir|chmod|chown|rm|cp|mv|ln|echo|true|set|export|addgroup|adduser|useradd|groupadd|touch|git\s+config|npm\s+cache|npm\s+prune|yarn\s+cache|pip3?\s+cache|find|sed)\b/;
+
+// Is `p` inside `dir`? Symlinks are followed when the path exists, so a link cannot lead out.
+function inside(dir, p) {
+  const real = (x) => { try { return fs.realpathSync(x); } catch { return path.resolve(x); } };
+  const r = path.relative(real(dir), real(p));
+  return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
+}
+
+// Mask what looks like a secret in a command before it is shown: --token=..., PASSWORD=..., keys.
+function redact(cmd) {
+  return String(cmd)
+    .replace(/(\b[\w-]*(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|auth|credential)[\w-]*\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/gi, '$1***')
+    .replace(/\b(sk|pk|rk)_(live|test)_[A-Za-z0-9]+/g, '***')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '***');
+}
+
+// The file Passenger should run, from `node [flags] file`: flags that take a value are skipped
+// with their value (node -r dotenv/config dist/index.js starts dist/index.js).
+function nodeEntry(words) {
+  const valued = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions',
+    '--env-file', '--title', '--inspect-port', '--input-type', '-p', '--print', '-e', '--eval']);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w === '-e' || w === '--eval' || w === '-p' || w === '--print') return null;   // inline code
+    if (valued.has(w)) { i++; continue; }
+    if (w.startsWith('-')) continue;
+    return w;
+  }
+  return null;
+}
+
+const UNSET = '\u0000unset\u0000';
+
+// ${VAR} on the PARSED compose file, so a .env value is data and never YAML: a multi-line key or a
+// value starting with # stays what it is. Unknown variables become UNSET and are reported.
+function interpolate(node, lookup, unresolved) {
+  if (typeof node === 'string') {
+    return node.replace(/\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (all, k1, op, arg, k2) => {
+      if (all === '$$') return '$';
+      const k = k1 || k2;
+      const v = lookup(k);
+      const set = v !== undefined;
+      const full = set && v !== '';
+      if (op === ':-') return full ? v : arg;
+      if (op === '-') return set ? v : arg;
+      if (op === ':+') return full ? arg : '';
+      if (op === '+') return set ? arg : '';
+      if (op === ':?' ? full : set) return v;
+      unresolved.add(k);
+      return UNSET;
+    });
+  }
+  if (Array.isArray(node)) return node.map((x) => interpolate(x, lookup, unresolved));
+  if (node && typeof node === 'object') {
+    const o = {};
+    for (const [k, v] of Object.entries(node)) o[k] = interpolate(v, lookup, unresolved);
+    return o;
+  }
+  return node;
+}
+
+// Read the project in `dir` and say what Hodifly would do with it. Pure: no network, no writes.
+function importPlan(dir, opts) {
+  const plan = {
+    dir, appDir: dir, compose: null, service: null, dockerfile: null, image: null,
+    settings: {}, persist: [], env: new Map(), buildOnly: new Set(), required: new Set(),
+    databases: [], dbVars: new Set(), warnings: [], notes: [], blockers: [],
+  };
+  const warn = (s) => plan.warnings.push(s);
+  const note = (s) => plan.notes.push(s);
+
+  // 1. The compose file, when there is one, picks the app service and its Dockerfile.
+  const composeName = typeof opts.file === 'string' ? opts.file
+    : ['compose.yaml', 'compose.yml', 'docker-compose.yml', 'docker-compose.yaml'].find((f) => fs.existsSync(path.join(dir, f)));
+  let compose = null;
+  if (composeName) {
+    plan.compose = composeName;
+    compose = readCompose(dir, composeName, plan);
+  }
+
+  const services = (compose && compose.services) || {};
+  const buildOf = (s) => (s && s.build ? (typeof s.build === 'string' ? { context: s.build } : s.build) : null);
+  let svcName = typeof opts.service === 'string' ? opts.service : null;
+  if (svcName && !services[svcName]) throw new ApiError(`no service "${svcName}" in ${composeName}. Services: ${Object.keys(services).join(', ')}`);
+  if (!svcName && compose) {
+    const built = Object.entries(services).filter(([, s]) => buildOf(s));
+    const ownCtx = built.filter(([, s]) => ['.', './', ''].includes(String(buildOf(s).context || '.')));
+    const pickFrom = ownCtx.length ? ownCtx : built;
+    // Several services built here: the one with ports is the web app, the others its workers.
+    const web = pickFrom.filter(([, s]) => s.ports || s.expose);
+    const chosen = web.length === 1 ? web[0] : pickFrom.length === 1 ? pickFrom[0] : null;
+    if (!chosen && pickFrom.length > 1) {
+      throw new ApiError(`${composeName} builds several services (${pickFrom.map(([n]) => n).join(', ')}). Say which one is the web app: --service NAME`);
+    }
+    if (chosen) svcName = chosen[0];
+  }
+  const svc = svcName ? services[svcName] : null;
+  const build = buildOf(svc);
+  plan.service = svcName;
+
+  // 2. The app's folder (a compose build context may be a sub-folder) and its Dockerfile.
+  if (build) {
+    const ctx = path.resolve(dir, String(build.context || '.'));
+    if (!inside(dir, ctx)) throw new ApiError(`service ${svcName} is built from ${build.context}, outside ${dir}. Run the import from that folder.`);
+    plan.appDir = ctx;
+  }
+  const appRel = path.relative(dir, plan.appDir);
+  let dfPath = null;
+  if (typeof opts.dockerfile === 'string') dfPath = path.resolve(dir, opts.dockerfile);
+  else if (build) {
+    dfPath = path.resolve(plan.appDir, String(build.dockerfile || 'Dockerfile'));
+    if (!inside(dir, dfPath)) throw new ApiError(`the Dockerfile of ${svcName} (${build.dockerfile}) is outside ${dir}.`);
+  } else if (fs.existsSync(path.join(dir, 'Dockerfile'))) dfPath = path.join(dir, 'Dockerfile');
+
+  let df = null;
+  if (dfPath) {
+    try { df = parseDockerfile(fs.readFileSync(dfPath, 'utf8')); } catch { throw new ApiError(`cannot read ${dfPath}.`); }
+    plan.dockerfile = path.relative(dir, dfPath) || 'Dockerfile';
+  } else if (svc && svc.image) {
+    plan.image = svc.image;
+  } else if (!compose) {
+    throw new ApiError(`no Dockerfile or docker-compose file in ${dir}.`);
+  } else {
+    throw new ApiError(`no service in ${composeName} is built from this folder. Say which one is the app: --service NAME`);
+  }
+  if (appRel) note(`the app is built from ${appRel}/: hodifly.json goes there, and it is the project's root directory.`);
+
+  const stages = df ? df.stages : [];
+  const stageByName = (n) => stages.find((s) => s.name && s.name.toLowerCase() === String(n).toLowerCase()) || (/^\d+$/.test(String(n)) ? stages[Number(n)] : null);
+  // build.target picks the stage Docker builds; otherwise the last one.
+  const target = typeof opts.target === 'string' ? opts.target : build && build.target;
+  let final = stages[stages.length - 1] || null;
+  if (target) {
+    final = stageByName(target);
+    if (!final) throw new ApiError(`the Dockerfile has no stage "${target}".`);
+  }
+  const finalImg = classifyImage(final ? final.image : plan.image);
+  // A stage built FROM an earlier stage inherits its base image.
+  const baseOf = (s) => { let x = s; while (x && x.parent) x = x.parent; return x ? classifyImage(x.image) : finalImg; };
+  // Stages the final one depends on (FROM parents, COPY --from): the rest of the file is ignored.
+  const used = new Set();
+  const walk = (s) => {
+    if (!s || used.has(s)) return;
+    used.add(s);
+    walk(s.parent);
+    for (const c of s.copies) if (c.from) walk(stageByName(c.from));
+  };
+  walk(final);
+  const usedStages = stages.filter((s) => used.has(s));
+  const finalBase = final ? baseOf(final) : finalImg;
+  const workdir = final ? final.workdir : '/';
+
+  // 3. The mode.
+  let mode = null;
+  let runtimeImg = finalBase;
+  let buildStages = final ? [final] : [];
+  const cmd = svc && svc.command ? toWords(svc.command) : (final && (final.cmd || final.entrypoint)) ? [...(final.entrypoint || []), ...(final.cmd || [])] : [];
+  const cmdLine = cmd.join(' ');
+  const serveAt = cmd.findIndex((w, i) => /^(serve|http-server)$/.test(w) &&
+    (i === 0 || ['npx', 'exec', 'dlx'].includes(cmd[i - 1]) || /node_modules\/\.bin\/?$/.test(cmd[i - 1])));
+
+  if (!final && finalBase.kind !== 'unknown' && !finalBase.kind.startsWith('unsupported:')) {
+    plan.blockers.push(`service ${svcName} runs the image ${plan.image} as it is, with no Dockerfile here: nothing to deploy from this folder.`);
+  } else if (finalBase.kind === 'static' || (finalBase.kind === 'node' && serveAt >= 0)) {
+    mode = 'static';
+    // The built site is whatever the final stage copies out of a builder into its web root.
+    const fromCopy = final.copies.find((c) => c.from && (STATIC_ROOTS.some((r) => c.dest.replace(/\/$/, '') === r || c.dest.startsWith(r + '/')) || finalBase.kind === 'node'));
+    const builder = fromCopy ? stageByName(fromCopy.from) : null;
+    let out = null;
+    if (builder) {
+      runtimeImg = baseOf(builder);
+      buildStages = usedStages.filter((s) => s !== final);
+      out = relTo(builder.workdir, fromCopy.srcs[0]);
+    } else if (finalBase.kind === 'node') {
+      buildStages = usedStages;
+      const after = cmd.slice(serveAt + 1);
+      for (let i = 0; i < after.length; i++) {
+        if (['-l', '--listen', '-p', '--port', '-c', '--config'].includes(after[i])) { i++; continue; }
+        if (!after[i].startsWith('-')) { out = relTo(workdir, after[i]); break; }
+      }
+    } else {
+      // Plain files copied into the web root: the repository is the site, nothing to build.
+      runtimeImg = { kind: 'none', runtime: 'none' };
+      const local = final.copies.find((c) => !c.from && STATIC_ROOTS.some((r) => c.dest.replace(/\/$/, '').startsWith(r)));
+      if (local && local.srcs[0] && !['.', './'].includes(local.srcs[0])) out = relTo('/', local.srcs[0]);
+    }
+    if (out && out.startsWith('/')) warn(`the built site comes from ${out}, outside the build folder: set the output folder with --output-directory.`);
+    else if (out && out !== '.') plan.settings.output_directory = out;
+  } else if (['node', 'php', 'python', 'ruby'].includes(finalBase.kind)) {
+    mode = finalBase.kind;
+    buildStages = usedStages;
+  } else if (finalBase.kind.startsWith('unsupported:')) {
+    plan.blockers.push(`${finalBase.ref}: ${finalBase.kind.slice(12)} does not run on Hodifly (static sites, PHP, Node, Python and Ruby do). Keep Docker on a Hodi virtual server, managed or not.`);
+  } else if (usedStages.some((s) => baseOf(s).kind.startsWith('unsupported:'))) {
+    // A compiled language shipped on a bare image (Go on distroless, Rust on scratch...).
+    const lang = usedStages.map((s) => baseOf(s).kind).find((x) => x.startsWith('unsupported:')).slice(12);
+    plan.blockers.push(`this image is a ${lang} build: ${lang} does not run on Hodifly (static sites, PHP, Node, Python and Ruby do). Keep Docker on a Hodi virtual server, managed or not.`);
+  } else {
+    // An OS image with a language installed by hand: look at what the RUN steps install.
+    const all = usedStages.flatMap((s) => s.runs).join(' ');
+    const guess = /\bnodejs\b|\bnpm\b/.test(all) ? 'node' : /\bphp\d*\b/.test(all) ? 'php' : /\bpython3?\b/.test(all) ? 'python' : /\bruby\b/.test(all) ? 'ruby' : null;
+    if (guess && !opts.mode) {
+      mode = guess;
+      buildStages = usedStages;
+      warn(`the base image ${finalBase.ref} is not a language image: guessed ${guess} from what it installs. Check it, or pass --mode.`);
+    } else if (!opts.mode) {
+      plan.blockers.push(`cannot tell what ${final ? final.image : plan.image} runs. Pass --mode static|node|php|python|ruby if Hodifly should run it.`);
+    }
+  }
+  if (opts.mode) mode = opts.mode;
+  if (mode) plan.settings.mode = mode;
+  if (mode && runtimeImg && runtimeImg.runtime) plan.settings.runtime = runtimeImg.runtime;
+
+  // 4. Build command, and what the RUN steps did that Hodifly does not.
+  const builds = [];
+  const systemPkgs = new Set();
+  const phpExt = new Set();
+  const skipped = [];
+  const inlineVars = new Map();
+  for (const s of buildStages) {
+    for (const run of s.runs) {
+      for (let step of runSteps(run)) {
+        // FOO=bar npm run build: the assignment becomes a build-only variable, so a token never
+        // lands in hodifly.json, which is committed.
+        let a;
+        while ((a = /^([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|\S*)\s+/.exec(step))) {
+          inlineVars.set(a[1], a[2].replace(/^(["'])([\s\S]*)\1$/, '$2'));
+          step = step.slice(a[0].length);
+        }
+        if (SYSTEM_STEP.test(step)) {
+          for (const p of step.split(/\s+/).slice(1)) if (/^[a-z0-9][a-z0-9+._-]+$/.test(p) && !/^(install|add|update|upgrade|clean|autoremove|purge|remove|del|-y|--no-cache|--no-install-recommends|apt-get|rm|lists|var|lib|apt)$/.test(p)) systemPkgs.add(p);
+          continue;
+        }
+        const ext = /docker-php-ext-(?:install|enable)\s+(.+)/.exec(step) || /install-php-extensions\s+(.+)/.exec(step) || /pecl\s+install\s+(.+)/.exec(step);
+        if (ext) { ext[1].split(/\s+/).filter((x) => /^[a-z][a-z0-9_-]*$/.test(x)).forEach((x) => phpExt.add(x.replace(/-\d.*$/, ''))); continue; }
+        if (INSTALL_STEP.test(step)) continue;
+        if (BUILD_STEP.test(step) && !/\binstall\b/.test(step)) { if (!builds.includes(step)) builds.push(step); continue; }
+        if (NOISE_STEP.test(step) || /^docker-php-|^pecl\b|^curl\b|^wget\b|^tar\b|^gpg\b/.test(step)) continue;
+        skipped.push(step);
+      }
+    }
+  }
+  if (builds.length) {
+    const b = builds.join(' && ');
+    if (redact(b) !== b) {
+      warn(`the build command seems to carry a secret (${redact(b)}). It is left out: hodifly.json is committed. Put the secret in a build-only variable, then set the command with --build-command.`);
+    } else {
+      plan.settings.build_command = b;
+    }
+  }
+  // PHP builds its own assets when package.json has a build script, and installs Composer itself.
+  if (mode === 'php' && plan.settings.build_command && /^(npm|pnpm|yarn)\s+(run\s+)?build$/.test(plan.settings.build_command)) delete plan.settings.build_command;
+  if (systemPkgs.size) {
+    warn(`system packages are installed in the image (${[...systemPkgs].slice(0, 12).join(', ')}${systemPkgs.size > 12 ? ', ...' : ''}). ` +
+      `On Hodi web hosting the system is managed for you: most of these are build tools you no longer need. If the app calls a program (ffmpeg, imagemagick...), ask support whether it is available.`);
+  }
+  if (phpExt.size) warn(`PHP extensions installed in the image: ${[...phpExt].join(', ')}. Check they are enabled in cPanel > Select PHP Version.`);
+  if (skipped.length) note(`not carried over, check whether the app needs them: ${skipped.slice(0, 6).map((x) => '`' + redact(x) + '`').join(', ')}${skipped.length > 6 ? ' ...' : ''}`);
+
+  // 5. Entry file and web root.
+  const nextStandalone = final && final.copies.some((c) => c.srcs.some((x) => /\.next\/standalone/.test(x)));
+  if (mode === 'node' && !opts.startup) {
+    let entry = null;
+    const nodeAt = cmd.findIndex((w) => /(^|\/)(node|nodejs|pm2-runtime|pm2)$/.test(w));
+    if (nextStandalone) {
+      note('a Next.js standalone build: Hodifly builds and starts Next.js itself, no startup file needed.');
+    } else if (nodeAt >= 0) {
+      entry = nodeEntry(cmd.slice(nodeAt + 1).filter((w) => w !== 'start'));
+    } else if (/^(npm|yarn|pnpm)(\s+run)?\s+start\b/.test(cmdLine)) {
+      const start = packageScript(plan.appDir, 'start');
+      const m = start && /^node\s+(.*)$/.exec(start);
+      if (m) entry = nodeEntry(toWords(m[1]));
+      else if (start && /\b(next|nuxt|remix-serve|astro|react-router-serve)\b/.test(start)) entry = null;
+      else if (start) warn(`the app starts with \`${redact(start)}\`: Passenger runs one file, set it with --startup if detection does not find it.`);
+    } else if (/\b(ts-node|tsx)\b/.test(cmdLine)) {
+      warn('the container runs TypeScript directly (ts-node / tsx): build it to JavaScript and point --startup at the compiled file.');
+    }
+    if (entry) plan.settings.startup = relTo(workdir, entry);
+  }
+  if (mode === 'php' && final) {
+    const root = final.env.APACHE_DOCUMENT_ROOT || final.env.DOCUMENT_ROOT || final.env.WEB_DOCUMENT_ROOT || null;
+    if (root) {
+      const r = relTo(workdir, root);
+      if (r && r !== '.' && !r.startsWith('/')) plan.settings.docroot = r;
+    }
+  }
+  if (mode === 'python' && /\b(uvicorn|hypercorn|daphne)\b/.test(cmdLine)) {
+    warn('the container serves the app with an ASGI server. Hodifly runs Python apps under Passenger (WSGI): check the app answers through its WSGI entry.');
+  }
+  if (/\b(octane|reverb|soketi|socket\.io)\b/i.test(cmdLine)) {
+    warn('the container runs a long-lived socket server (Octane, Reverb, WebSockets): not available on web hosting. Use polling, or keep Docker on a virtual server.');
+  }
+  for (const k of ['startup', 'docroot', 'build_command', 'output_directory', 'runtime']) {
+    if (opts[k] !== undefined) plan.settings[k] = opts[k];
+  }
+
+  // 6. Variables: Dockerfile ENV and ARG first, then compose (which wins, as it does in Docker).
+  const containerPaths = [];
+  const addVar = (k, v, buildOnly) => {
+    if (IMPORT_SKIP_ENV.has(k) || !ENV_NAME.test(k)) return;
+    const s = v === null || v === undefined ? '' : String(v);
+    // A path inside the container (PYTHONPATH=/app, NODE_PATH=/app/node_modules) means nothing
+    // on the hosting account.
+    if (s.startsWith('/') && (/(PATH|HOME|DIR|ROOT|ENV|PREFIX|CACHE)$/.test(k) || s === workdir || s.startsWith(workdir.replace(/\/$/, '') + '/'))) {
+      if (!containerPaths.includes(k)) containerPaths.push(k);
+      plan.env.delete(k);
+      return;
+    }
+    plan.env.set(k, s);
+    if (buildOnly) plan.buildOnly.add(k); else plan.buildOnly.delete(k);
+  };
+  for (const [k, v] of inlineVars) addVar(k, v, true);
+  if (final) {
+    for (const s of mode === 'static' ? buildStages : [final]) {
+      for (const [k, v] of Object.entries(s.args)) if (v !== null) addVar(k, v, true);
+      for (const [k, v] of Object.entries(s.env)) addVar(k, v, mode === 'static');
+    }
+  }
+  if (svc) {
+    for (const [k, v] of Object.entries(kv(build && build.args))) if (v !== null) addVar(k, v, true);
+    for (const f of [].concat(svc.env_file || [])) {
+      const file = typeof f === 'string' ? f : f && f.path;
+      if (!file) continue;
+      const full = path.resolve(dir, file);
+      if (!inside(dir, full)) { warn(`env_file ${file} is outside ${dir}: not read.`); continue; }
+      try {
+        for (const [k, v] of parseDotenv(fs.readFileSync(full, 'utf8')).vars) addVar(k, v, mode === 'static');
+      } catch (e) {
+        if (!(f && f.required === false)) warn(`env_file ${file} could not be read${e instanceof ApiError ? ': ' + e.message : ''}.`);
+      }
+    }
+    for (const [k, v] of Object.entries(kv(svc.environment))) {
+      if (v === null) { plan.required.add(k); plan.env.delete(k); continue; }   // "- KEY" alone: taken from the shell in Docker
+      addVar(k, v, mode === 'static');
+    }
+  }
+  for (const [k, v] of [...plan.env]) {
+    if (v.includes(UNSET)) { plan.env.delete(k); plan.required.add(k); }
+  }
+  if (containerPaths.length) note(`container paths not carried over: ${containerPaths.join(', ')}.`);
+
+  // 7. The other services.
+  const myBuild = build ? JSON.stringify(build) : null;
+  for (const [name, s] of Object.entries(services)) {
+    if (!s || name === svcName) continue;
+    if (buildOf(s) && JSON.stringify(buildOf(s)) === myBuild) {
+      const words = toWords(s.command || '');
+      const c = words.join(' ');
+      // Only the program and its subcommand are shown: the rest of a command line may hold a secret.
+      const what = redact(words.slice(0, 3).join(' ')) || 'default command';
+      if (/artisan\s+(queue:work|horizon)|messenger:consume/.test(c)) note(`${name} (${what}): Hodifly starts Laravel queues, Horizon and Symfony Messenger by itself.`);
+      else if (/artisan\s+schedule:(work|run)/.test(c)) note(`${name}: the Laravel scheduler runs from cron on Hodifly, nothing to do.`);
+      else warn(`${name} runs the app with another command (${what}). Background workers go in cPanel > Workers; scheduled calls go in "crons" in hodifly.json.`);
+      continue;
+    }
+    const img = classifyImage(s.image || '');
+    const envOf = kv(s.environment);
+    if (img.kind === 'mysql' || img.kind === 'postgresql') {
+      const dbName = envOf.MYSQL_DATABASE || envOf.MARIADB_DATABASE || envOf.POSTGRES_DB || name;
+      plan.databases.push({ service: name, engine: img.kind, name: String(dbName).toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 32) });
+    } else if (img.kind === 'redis') {
+      warn(`${name} (${s.image}): Redis is included from the SITE PRO plan. Point the app at it in the variables listed as to set.`);
+    } else if (img.kind === 'devtool') {
+      note(`${name} (${s.image}): a development tool, not needed in production.`);
+    } else if (img.kind === 'static' && !buildOf(s)) {
+      note(`${name} (${s.image}): a web server in front of the app. Hodifly serves the app itself.`);
+    } else if (s.image || buildOf(s)) {
+      warn(`${name} (${s.image || 'built from ' + (buildOf(s).context || '.')}): no equivalent on web hosting. Keep it elsewhere (a Hodi virtual server, a managed service) and set its address in the variables.`);
+    }
+  }
+
+  // 8. Variables that point at another container. A value is an address only in an address-like
+  // place (a URL, host=, or a *_HOST variable): QUEUE_CONNECTION=database or CACHE_DRIVER=redis
+  // name a driver, not the service that happens to share the word.
+  const otherNames = Object.keys(services).filter((n) => n !== svcName);
+  const esc = (n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const HOSTISH = /(HOST|HOSTNAME|SERVER|ADDR|ADDRESS|ENDPOINT)$/;
+  const pointsAt = (k, v) => otherNames.find((n) => {
+    const e = esc(n);
+    if (new RegExp(`(@|://)${e}(?=[:/?]|$)|\\bhost=${e}\\b`).test(String(v))) return true;
+    return HOSTISH.test(k) && new RegExp(`^${e}(:\\d+)?$`).test(String(v));
+  });
+  const dbSvcs = new Set(plan.databases.map((d) => d.service));
+  if (plan.databases.length === 1) {
+    // Database settings travel in groups (DB_HOST, DB_USER, DB_PASSWORD...). A group belongs to the
+    // compose database when one of its addresses points at it, or when it has the usual name and
+    // no address pointing anywhere else. ANALYTICS_DB_HOST=stats.example.com stays as it is.
+    const SUFFIX = /_?(HOST|HOSTNAME|PORT|NAME|DATABASE|DB|USER|USERNAME|PASSWORD|PASS|URL|URI|DSN|CONNECTION)$/;
+    const STANDARD = new Set(['DB', 'DATABASE', 'MYSQL', 'MARIADB', 'POSTGRES', 'POSTGRESQL', 'PG', 'SQL']);
+    const groups = new Map();
+    for (const k of plan.env.keys()) {
+      if (!SUFFIX.test(k)) continue;
+      const prefix = k.replace(SUFFIX, '');
+      if (!groups.has(prefix)) groups.set(prefix, []);
+      groups.get(prefix).push(k);
+    }
+    for (const [prefix, keys] of groups) {
+      const addr = keys.filter((k) => /(HOST|HOSTNAME|URL|URI|DSN)$/.test(k));
+      const targets = addr.map((k) => pointsAt(k, plan.env.get(k)));
+      const local = (v) => /^(|localhost|127\.0\.0\.1)(:\d+)?$/.test(String(v));
+      const isDb = targets.some((t) => dbSvcs.has(t)) ||
+        (STANDARD.has(prefix) && addr.every((k, i) => (targets[i] ? dbSvcs.has(targets[i]) : local(plan.env.get(k)))));
+      if (!isDb) continue;
+      for (const k of keys) { plan.env.delete(k); plan.dbVars.add(k); }
+    }
+  } else if (plan.databases.length > 1) {
+    warn(`${plan.databases.length} databases: the variables pointing at them are left for you to set.`);
+  }
+  for (const [k, v] of [...plan.env]) {
+    if (pointsAt(k, v)) { plan.env.delete(k); plan.required.add(k); }
+  }
+
+  // 9. Folders that must survive a deploy: the app's named volumes and VOLUMEs inside its folder.
+  // A bind mount shares a folder of YOUR machine (often the source itself): never persisted, or
+  // the code would be frozen on the first release.
+  const vols = [];
+  for (const v of [].concat(svc && svc.volumes || [])) {
+    if (typeof v === 'string') {
+      const parts = v.split(':');
+      if (parts.length === 1) vols.push({ target: parts[0], kind: 'volume' });
+      else vols.push({ source: parts[0], target: parts[1], kind: /^[./~]/.test(parts[0]) ? 'bind' : 'volume' });
+    } else if (v && v.target) vols.push({ source: v.source, target: v.target, kind: v.type || 'volume' });
+  }
+  for (const v of final ? final.volumes : []) vols.push({ target: v, kind: 'volume' });
+  const binds = [];
+  for (const v of vols) {
+    if (v.kind === 'tmpfs' || v.kind === 'npipe') continue;
+    const rel = relTo(workdir, v.target);
+    if (v.kind === 'bind') {
+      if (rel === '.' || rel === '') note('the source folder is mounted into the container for development: not needed, Hodifly deploys from git.');
+      else binds.push(rel);
+      continue;
+    }
+    if (rel === '.' || rel === '') continue;
+    if (rel.startsWith('/')) { note(`volume ${v.target} is outside the app folder: not carried over.`); continue; }
+    if (/^(node_modules|vendor|\.venv|venv)(\/|$)/.test(rel)) continue;
+    if (/^storage(\/|$)/.test(rel) && mode === 'php') { note('storage/ is kept across deploys by Hodifly already.'); continue; }
+    const p = rel + '/';
+    if (!plan.persist.includes(p)) plan.persist.push(p);
+  }
+  const bindsLeft = binds.filter((b) => !plan.persist.includes(b + '/') && !(mode === 'php' && /^storage(\/|$)/.test(b)));
+  if (bindsLeft.length) {
+    note(`bind mounts not carried over: ${bindsLeft.join(', ')}. They share a folder of your machine; if the app writes data there, add the path to "persist" in hodifly.json (a trailing / for a folder).`);
+  }
+
+  // 10. Values that are fine on a laptop and wrong in production.
+  const devish = [['NODE_ENV', /^(development|dev)$/i], ['APP_ENV', /^(local|dev|development)$/i], ['APP_DEBUG', /^(true|1)$/i],
+    ['DEBUG', /^(true|1)$/i], ['DJANGO_DEBUG', /^(true|1)$/i], ['FLASK_DEBUG', /^(true|1)$/i], ['RAILS_ENV', /^development$/i]];
+  for (const [k, re] of devish) if (plan.env.has(k) && re.test(plan.env.get(k))) warn(`${k}=${plan.env.get(k)} is a development value: change it before you go live.`);
+
+  return plan;
+}
+
+function toWords(v) {
+  if (Array.isArray(v)) return v.map(String);
+  return (String(v || '').match(/"[^"]*"|'[^']*'|\S+/g) || []).map((w) => w.replace(/^(["'])(.*)\1$/, '$2'));
+}
+
+// compose `environment` and `args` come as a map or as a list of KEY=VALUE / KEY.
+function kv(v) {
+  const out = {};
+  if (Array.isArray(v)) {
+    for (const item of v) {
+      if (item === null || typeof item === 'object') continue;
+      const s = String(item);
+      const eq = s.indexOf('=');
+      if (eq > 0) out[s.slice(0, eq)] = s.slice(eq + 1); else out[s] = null;
+    }
+  } else if (v && typeof v === 'object') {
+    for (const [k, x] of Object.entries(v)) out[k] = x === null || x === undefined ? null : String(x);
+  }
+  return out;
+}
+
+function packageScript(dir, name) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    return pkg.scripts && pkg.scripts[name] ? String(pkg.scripts[name]) : null;
+  } catch {
+    return null;
+  }
+}
+
+// The compose file, read here with ${VAR} filled from the .env next to it, never from your shell.
+// `docker compose config` is asked only for what this reader cannot follow (extends, include),
+// in the same bare environment.
+function readCompose(dir, file, plan) {
+  let text;
+  try { text = fs.readFileSync(path.join(dir, file), 'utf8'); } catch { throw new ApiError(`cannot read ${file}.`); }
+  let dotenv = new Map();
+  try { dotenv = parseDotenv(fs.readFileSync(path.join(dir, '.env'), 'utf8')).vars; } catch { /* no .env */ }
+  const unresolved = new Set();
+
+  if (/^\s*(extends|include)\s*:/m.test(text)) {
+    const env = {};
+    for (const k of ['PATH', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'DOCKER_CERT_PATH', 'DOCKER_TLS_VERIFY']) {
+      if (process.env[k] !== undefined) env[k] = process.env[k];
+    }
+    const r = process.env.HODIFLY_NO_DOCKER ? { status: 1 } : spawnSync('docker', ['compose', '-f', file, 'config', '--format', 'json', '--no-interpolate'], { cwd: dir, encoding: 'utf8', timeout: 20000, env });
+    if (r.status === 0 && r.stdout) {
+      let c = null;
+      try { c = JSON.parse(r.stdout); } catch { /* below */ }
+      if (c) {
+        // config gives absolute build contexts and merges env_file into environment.
+        for (const s of Object.values(c.services || {})) {
+          if (s && s.build && s.build.context) s.build.context = path.relative(dir, s.build.context) || '.';
+          if (s && s.env_file) delete s.env_file;
+        }
+        c = interpolate(c, (k) => dotenv.get(k), unresolved);
+        if (unresolved.size) plan.notes.push(`${file} uses ${[...unresolved].join(', ')}, not defined in .env: the variables that need them are listed as to set.`);
+        return c;
+      }
+    }
+    plan.warnings.push(`${file} uses extends or include, which this reader does not follow and \`docker compose config\` could not resolve: check the plan.`);
+  }
+
+  const c = interpolate(parseYaml(text) || {}, (k) => dotenv.get(k), unresolved);
+  if (unresolved.size) plan.notes.push(`${file} uses ${[...unresolved].join(', ')}, not defined in .env: the variables that need them are listed as to set.`);
+  return c;
+}
+
+// The hodifly.json the plan describes: settings the repository should carry with it.
+function importHodiflyJson(plan) {
+  const s = plan.settings;
+  const j = {};
+  if (s.mode) j.mode = s.mode;
+  if (s.runtime) j.runtime = s.runtime;
+  if (s.build_command !== undefined) j.build = s.build_command;
+  if (s.output_directory) j.output = s.output_directory;
+  if (s.docroot) j.docroot = s.docroot;
+  if (s.startup) j.startup = s.startup;
+  if (plan.persist.length) j.persist = plan.persist;
+  // Only what the app cannot start without and that nothing sets by itself: the variables left to
+  // you and the database settings. A missing required name stops the deploy, so incidental
+  // variables (APP_DEBUG, MOTD...) are not listed.
+  const req = [...plan.required, ...plan.dbVars].filter((k) => ENV_NAME.test(k) && !plan.buildOnly.has(k));
+  if (req.length) j.env = { required: [...new Set(req)].sort() };
+  return j;
+}
+
+function showPlan(plan, json) {
+  const s = plan.settings;
+  const src = [plan.compose && `${plan.compose}${plan.service ? ' (service ' + plan.service + ')' : ''}`, plan.dockerfile].filter(Boolean).join(', ');
+  console.log(`Read: ${src || plan.image}\n`);
+  if (plan.blockers.length) {
+    for (const b of plan.blockers) console.log(`  x ${b}`);
+    console.log('');
+    return;
+  }
+  const rows = [['mode', s.mode], ['runtime', s.runtime], ['build command', s.build_command], ['output directory', s.output_directory],
+    ['web root (php)', s.docroot], ['startup file', s.startup], ['persist', plan.persist.join(', ')]].filter(([, v]) => v);
+  for (const [k, v] of rows) console.log(`  ${k.padEnd(18)} ${v}`);
+  if (!s.build_command && s.mode !== 'static') console.log(`  ${'build command'.padEnd(18)} (none: Hodifly installs dependencies itself)`);
+
+  const runtimeVars = [...plan.env.keys()].filter((k) => !plan.buildOnly.has(k));
+  const buildVars = [...plan.env.keys()].filter((k) => plan.buildOnly.has(k));
+  console.log('');
+  if (runtimeVars.length) console.log(`  variables          ${runtimeVars.join(', ')}`);
+  if (buildVars.length) console.log(`  build-only         ${buildVars.join(', ')}`);
+  for (const d of plan.databases) console.log(`  database           ${d.engine} "${d.name}" (replaces service ${d.service}; DATABASE_URL and DB_* set for you)`);
+  if (plan.dbVars.size) console.log(`  from the database  ${[...plan.dbVars].join(', ')}`);
+  if (plan.required.size) console.log(`  to set yourself    ${[...plan.required].join(', ')}`);
+  for (const w of plan.warnings) console.log(`\n  ! ${w}`);
+  for (const n of plan.notes) console.log(`\n  - ${n}`);
+  console.log('');
+  console.log('hodifly.json:');
+  console.log(JSON.stringify(json, null, 2).replace(/^/gm, '  '));
+  console.log('');
+}
+
+// Values for the app's own database variables, once the database exists. By suffix, so MYSQL_HOST,
+// PGPASSWORD or DATABASE_URL end up with the matching piece.
+function dbVarValue(k, created, engine) {
+  const e = DB_ENGINES[engine];
+  if (/(URL|URI|DSN)$/.test(k)) return created.env.DATABASE_URL;
+  if (/HOST(NAME)?$/.test(k)) return 'localhost';
+  if (/PORT$/.test(k)) return String(e.port);
+  if (/(USER|USERNAME)$/.test(k)) return created.user;
+  if (/(PASSWORD|PASS)$/.test(k)) return created.password;
+  if (/CONNECTION$/.test(k)) return e.connection;
+  if (/(NAME|DATABASE|DB)$/.test(k)) return created.db;
+  return null;
+}
+
+async function cmdImport(args, opts) {
+  const dir = path.resolve(args[0] || '.');
+  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new ApiError(`${dir} is not a folder.`);
+  const creating = !!opts.domain;
+  if (creating && wantJson()) throw new ApiError('--json only prints the plan: drop --domain to get it as JSON, or drop --json to create the project.');
+  if (creating && !opts.repo && !opts.push) throw new ApiError('with --domain, say where the code comes from: --repo O/R or --push.');
+
+  const plan = importPlan(dir, opts);
+  const json = importHodiflyJson(plan);
+
+  if (wantJson()) {
+    console.log(JSON.stringify({
+      dir: plan.dir, app_dir: plan.appDir, compose: plan.compose, service: plan.service, dockerfile: plan.dockerfile,
+      settings: plan.settings, persist: plan.persist,
+      env: Object.fromEntries([...plan.env.keys()].map((k) => [k, plan.buildOnly.has(k) ? 'build-only' : 'build + app'])),
+      required: [...plan.required], from_database: [...plan.dbVars], databases: plan.databases,
+      warnings: plan.warnings, notes: plan.notes, blockers: plan.blockers, hodifly_json: json,
+    }, null, 2));
+    if (plan.blockers.length) process.exitCode = 1;
+    return;
+  }
+  showPlan(plan, json);
+  if (plan.blockers.length) throw new ApiError('nothing created: Hodifly cannot run this project as it is.');
+
+  const jsonPath = path.join(plan.appDir, 'hodifly.json');
+  const writeJson = () => {
+    if (!Object.keys(json).length) return;
+    if (fs.existsSync(jsonPath) && !opts.force) {
+      console.log(`hodifly.json already exists: left as it is (--force replaces it).`);
+      return;
+    }
+    fs.writeFileSync(jsonPath, JSON.stringify(json, null, 2) + '\n');
+    console.log(`Wrote ${path.relative(process.cwd(), jsonPath) || 'hodifly.json'}. Commit it: the repository then carries these settings to every deploy.`);
+  };
+
+  if (opts.dry_run) return console.log(creating ? 'Dry run: nothing written, nothing created.' : 'Dry run: nothing written.');
+  if (!creating) {
+    writeJson();
+    console.log(`\nNext: ${PROG} import --domain example.com --repo my-org/my-app   (or --push)`);
+    console.log(`      creates the project, its variables${plan.databases.length ? ' and its database' : ''}. Add --dry-run to only look.`);
+    return;
+  }
+
+  if (!opts.yes) {
+    if (!process.stdin.isTTY) throw new ApiError('add --yes to create the project when not on a terminal.');
+    const what = [`project on ${opts.domain}`, plan.env.size && `${plan.env.size} variable(s)`,
+      plan.databases.length && `${plan.databases.length} database(s)`].filter(Boolean).join(', ');
+    if (!(await confirm(`Write hodifly.json and create ${what}? [y/N] `))) return console.log('Nothing written, nothing created.');
+  }
+  writeJson();
+
+  const cfg = readConfig();
+  const { profile } = pick(cfg, opts, opts.domain, { asProject: false });
+
+  // An app in a sub-folder of the repository is a monorepo package.
+  const send = { domain: opts.domain };
+  const top = spawnSync('git', ['-C', plan.appDir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' });
+  const rootDir = top.status === 0 ? path.relative(top.stdout.trim(), plan.appDir) : '';
+  if (rootDir && !rootDir.startsWith('..')) send.root_directory = rootDir;
+  for (const k of ['mode', 'runtime', 'build_command', 'output_directory', 'docroot', 'startup']) {
+    if (plan.settings[k] !== undefined) send[k] = plan.settings[k];
+  }
+  if (plan.persist.length) send.persist = plan.persist.join('\n');
+  for (const k of ['directory', 'name', 'branch']) if (typeof opts[k] === 'string') send[k] = opts[k];
+  if (opts.push) send.source = 'push'; else send.repo = opts.repo;
+
+  const out = await call(profile, 'create_project', send);
+  const project = (out && (out.id || out.name)) || null;
+  if (!project) throw new ApiError(`the project was created but the server did not say its id. Run: ${PROG} projects`);
+  const label = out.name || project;
+  console.log(`Project ${label} created on ${opts.domain}.`);
+
+  // Everything else says what is left when a step fails: the project exists by then.
+  try {
+    if (plan.env.size) {
+      const vars = Object.create(null);
+      const flags = Object.create(null);
+      for (const [k, v] of plan.env) { vars[k] = v; if (plan.buildOnly.has(k)) flags[k] = true; }
+      const send2 = { project, vars: JSON.stringify(vars) };
+      if (Object.keys(flags).length) send2.build_only = JSON.stringify(flags);
+      await call(profile, 'set_env', send2);
+      console.log(`Variables saved: ${plan.env.size}.`);
+    }
+    for (const [i, d] of plan.databases.entries()) {
+      const created = await createDatabase(profile, d.name, d.engine);
+      const vars = Object.create(null);
+      if (i === 0) {
+        Object.assign(vars, created.env);
+        for (const k of plan.dbVars) {
+          const v = dbVarValue(k, created, d.engine);
+          if (v !== null) vars[k] = v; else plan.required.add(k);
+        }
+      }
+      if (Object.keys(vars).length) await call(profile, 'set_env', { project, vars: JSON.stringify(vars) });
+      console.log(`Database ${created.db} (${d.engine}) created${i === 0 ? ', its settings saved in the variables' : ''}.`);
+      console.log(`  Bring the data over: docker compose exec ${d.service} ${d.engine === 'mysql' ? 'mysqldump -u root -p ' + d.name : 'pg_dump -U postgres ' + d.name} > dump.sql,`);
+      console.log(`  then import dump.sql with ${d.engine === 'mysql' ? 'phpMyAdmin' : 'phpPgAdmin'} in cPanel.`);
+    }
+  } catch (e) {
+    throw new ApiError(`the project exists, but setting it up stopped: ${e.message}\n  Finish with ${PROG} env / ${PROG} db, then ${PROG} deploy ${label}`);
+  }
+
+  if (cfg.profiles[profile.name]) {
+    await reindex(cfg.profiles[profile.name]);
+    writeConfig(cfg);
+  }
+
+  if (plan.required.size) console.log(`Still to set before the app can run: ${[...plan.required].join(', ')}\n  ${PROG} env set KEY=VALUE ${label}`);
+  console.log('');
+  if (opts.push) {
+    showPushHandover(out, label);
+    if (fs.existsSync(jsonPath)) console.log(`\nCommit hodifly.json before you push.`);
+  } else if (opts.deploy) {
+    await startDeployment(profile, project);
+  } else {
+    console.log(`Commit and push hodifly.json, or deploy now: ${PROG} deploy ${label}`);
+  }
+}
+
+function importUsage() {
+  console.log(`${PROG} import - move a Docker project to Hodifly
+
+  ${PROG} import [folder]                          read Dockerfile / docker-compose.yml, show the
+                                                   plan and write hodifly.json
+  ${PROG} import [folder] --domain D --repo O/R    ...and create the project, its variables and
+  ${PROG} import [folder] --domain D --push        its databases (--push: no GitHub, you push to Hodifly)
+
+Nothing runs Docker and nothing is built locally. What Hodifly does itself (web server, TLS,
+installing dependencies) is left behind; what it cannot run (another language, system packages,
+services such as Elasticsearch) is listed, never guessed. Variable values are never printed.
+
+From docker-compose: the app service (the one built from this folder), its environment and
+env_file, its build args (build-only), its volumes inside the app folder (persist), and a MySQL,
+MariaDB or PostgreSQL service, which becomes a database on your account with DATABASE_URL and
+DB_* set. Variables pointing at another container are listed for you to set. Bind mounts are
+never persisted (they share a folder of your machine); \${VAR} comes from the .env next to the
+compose file, never from your shell; env_file outside the folder is not read.
+
+Options:
+  --service NAME      the compose service that is the web app, when several are built here
+  --file FILE         the compose file (default: compose.yaml, docker-compose.yml...)
+  --dockerfile FILE   the Dockerfile, when it is not the service's or ./Dockerfile
+  --target STAGE      the Dockerfile stage to read (default: the service's build.target, or the last)
+  --mode, --runtime, --build-command, --output-directory, --docroot, --startup
+                      override what was read
+  --domain D          create the project on this domain (with --repo O/R or --push)
+  --name N, --directory D, --branch B   as for "projects add"
+  --deploy            with --repo: deploy right away
+  --dry-run           show the plan, write nothing, create nothing
+  --force             replace an existing hodifly.json
+  --yes               no confirmation (required when not on a terminal)
+  --json              the plan as JSON (values never included; not with --domain)`);
+}
+
 function need(v, msg) {
   if (!v) throw new ApiError(msg);
   return v;
@@ -1145,7 +2244,7 @@ function need(v, msg) {
 // --flag value, or --flag on its own for a switch. Dashes become underscores, so --root-directory
 // arrives as root_directory: the name the API uses. The SWITCHES never take a value, so a
 // positional after them stays a positional (`env --show my-site`, `ls --prod my-site`).
-const SWITCHES = new Set(['show', 'build_only', 'deploy', 'replace', 'yes', 'prod', 'production', 'push']);
+const SWITCHES = new Set(['show', 'build_only', 'deploy', 'replace', 'yes', 'prod', 'production', 'push', 'dry_run', 'force']);
 
 function parse(argv) {
   const args = [];
@@ -1197,6 +2296,11 @@ function usage() {
   ${PROG} db create NAME [--project P]         database + user + privileges, settings into P
                                                (${PROG} db --help for the details)
 
+  ${PROG} import [folder]                      read a Dockerfile / docker-compose.yml: the plan
+                                               and a hodifly.json
+  ${PROG} import --domain D --repo O/R|--push  ...and create the project, variables, databases
+                                               (${PROG} import --help for the details)
+
 <project> is a project name or its id. With several accounts signed in, the project or domain name
 picks the right server on its own; add --profile <name> when you want to be explicit.
 
@@ -1247,12 +2351,14 @@ const COMMANDS = {
   remote: cmdRemote, tokens: cmdRemote, token: cmdToken,
   env: cmdEnv,
   db: cmdDb, database: cmdDb, databases: cmdDb,
+  import: cmdImport, 'from-docker': cmdImport,
 };
 
 async function main() {
   const argv = process.argv.slice(2);
   if (argv[0] === 'env' && (argv.includes('--help') || argv.includes('-h'))) return envUsage();
   if (/^(db|databases?)$/.test(argv[0] || '') && (argv.includes('--help') || argv.includes('-h'))) return dbUsage();
+  if (/^(import|from-docker)$/.test(argv[0] || '') && (argv.includes('--help') || argv.includes('-h'))) return importUsage();
   if (argv.includes('--help') || argv.includes('-h') || argv.length === 0) return usage();
   if (argv.includes('--version')) return console.log(`${PROG} ${VERSION}`);
 

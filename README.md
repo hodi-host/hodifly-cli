@@ -147,6 +147,56 @@ hodifly db create crm >> .env                     # no project: the .env lines g
 These are the rules the Hodi MCP server follows for `create_database`, so a database made by your
 AI assistant and one made here look the same.
 
+## From Docker
+
+`import` reads a `Dockerfile` and a `docker-compose.yml` and turns them into a Hodifly project.
+Nothing runs Docker and nothing is built on your machine: the files are read for what Hodifly
+needs to know, and what a container brings that Hodifly does itself (the web server, TLS,
+installing dependencies) is left behind.
+
+```
+hodifly import                                   # the plan, and a hodifly.json next to the code
+hodifly import --dry-run                         # the plan only, nothing written
+hodifly import --domain shop.example.com --push  # ...and create the project, variables, databases
+hodifly import api --domain api.example.com --repo my-org/mono --deploy
+```
+
+What is read:
+
+| From | Becomes |
+| ---- | ---- |
+| The last stage's base image (`node:20`, `php:8.3-apache`, `python:3.12`...) | `mode` and `runtime` |
+| An nginx / httpd / Caddy image serving what a build stage copied into it | a static site, its `output` folder |
+| `RUN npm run build`, `next build`, `collectstatic`... | the build command (installs are dropped: Hodifly runs them) |
+| `CMD ["node", "dist/main.js"]`, or `npm start` and its script | `startup` |
+| `APACHE_DOCUMENT_ROOT` | `docroot` |
+| `ENV`, compose `environment` and `env_file` | environment variables (`ARG`, build args and `FOO=bar npm run build`: build-only) |
+| The app's named volumes and `VOLUME`s inside its folder | `persist` (bind mounts never: they share a folder of your machine, often the code itself) |
+| A MySQL, MariaDB or PostgreSQL service | a database on your account, `DATABASE_URL` and `DB_*` set, and the app's own `*_HOST`, `*_PASSWORD`... filled in |
+
+What it says rather than guesses: a language Hodifly does not run (Go, Java, Rust, .NET: keep
+Docker on a Hodi virtual server), system packages and PHP extensions installed in the image,
+other services (Redis, Elasticsearch...), workers, variables that point at another container,
+and development values (`APP_DEBUG=true`, `NODE_ENV=development`). Variable values are never
+printed.
+
+- The app service is the one built from this folder; `--service NAME` when several are. Its
+  `build.target` picks the Dockerfile stage (`--target` otherwise). A build context in a
+  sub-folder becomes the project's root directory, and `hodifly.json` is written there.
+- `${VAR}` in the compose file is filled from the `.env` next to it, never from your shell. Only
+  for `extends` and `include` is `docker compose config` asked, in the same bare environment.
+- `env_file`, build contexts and Dockerfiles outside the folder are not read.
+- Database settings move to the new database by group (`DB_HOST`, `DB_USER`, `DB_PASSWORD`...):
+  a group whose address points elsewhere (`ANALYTICS_DB_HOST=stats.example.com`) stays as it is,
+  and a driver name (`QUEUE_CONNECTION=database`) is never taken for an address.
+- `env.required` in `hodifly.json` lists only what is left to set and the database settings,
+  since a missing required name stops the deploy.
+- `hodifly.json` is written next to the code and never over an existing one (`--force`). Commit it.
+- `--mode`, `--runtime`, `--build-command`, `--output-directory`, `--docroot` and `--startup`
+  override what was read. `--name`, `--directory` and `--branch` work as for `projects add`.
+- Creating needs `--yes` when not on a terminal. If a step fails after the project exists, the
+  message says what is left to do.
+
 ## More than one account
 
 Hosting accounts live on different servers, so `hodifly login` remembers each one as a profile and

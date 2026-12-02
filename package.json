@@ -1,7 +1,7 @@
 {
   "name": "hodifly",
-  "version": "1.4.0",
-  "description": "Deploy from git on cPanel. Command line for Hodifly projects: deploy, roll back, tail build logs, env vars, databases.",
+  "version": "1.5.0",
+  "description": "Deploy from git on cPanel. Command line for Hodifly projects: deploy, roll back, tail build logs, env vars, databases, import from Docker.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/hodi-host/hodifly-cli.git"
